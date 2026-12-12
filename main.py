@@ -8,7 +8,7 @@ from aiogram.filters import Command, CommandObject
 # ===== НАСТРОЙКИ (задай в Railway → Variables) =====
 TOKEN = os.environ["BOT_TOKEN"]
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://hambot-production.up.railway.app")
-ADMIN_IDS = {x.strip() for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
+ADMIN_IDS = {x.strip() for x in os.environ.get("PoRashik", "").split(",") if x.strip()}
 DB_PATH = os.path.join(os.environ.get("DATA_DIR", "."), "users.json")
 
 bot = Bot(token=TOKEN)
