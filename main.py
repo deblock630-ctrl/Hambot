@@ -6,7 +6,7 @@ from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, W
 from aiogram.filters import Command, CommandObject
 
 # ===== НАСТРОЙКИ (задай в Railway → Variables) =====
-TOKEN = os.environ["9003918789:AAFQCOXzx9MsHuUOXPWlEf047N8w2I6h-Sw"]
+TOKEN = os.environ["BOT_TOKEN"]
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://hambot-production.up.railway.app")
 ADMIN_IDS = {x.strip() for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
 DB_PATH = os.path.join(os.environ.get("DATA_DIR", "."), "users.json")
