@@ -1,682 +1,482 @@
-import asyncio
-import os
+import asyncio, os, json, hmac, hashlib, time
+from urllib.parse import parse_qsl
 from aiohttp import web
-from aiogram import Bot, Dispatcher, Router, F
+from aiogram import Bot, Dispatcher, Router
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 
-# 👇 ТВОЙ ТОКЕН
-TOKEN = "9003918789:AAFQCOXzx9MsHuUOXPWlEf047N8w2I6h-Sw"
-# 👇 ТВОЯ ССЫЛКА ИЗ RAILWAY
-WEBAPP_URL = "https://hambot-production.up.railway.app" 
+# ===== НАСТРОЙКИ (задай в Railway → Variables) =====
+TOKEN = os.environ["BOT_TOKEN"]
+WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://hambot-production.up.railway.app")
+ADMIN_IDS = {x.strip() for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
+DB_PATH = os.path.join(os.environ.get("DATA_DIR", "."), "users.json")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 router = Router()
-users = {} 
+BOT_USERNAME = ""
 
-HTML_PAGE = """
+# ===== БАЗА (JSON-файл; на Railway подключи Volume и задай DATA_DIR) =====
+try:
+    with open(DB_PATH, encoding="utf-8") as f:
+        db = json.load(f)
+except Exception:
+    db = {}
+dirty = False
+
+def new_rec(name="Игрок"):
+    return {"data": None, "name": name, "score": 0, "friends": 0, "refPassive": 0,
+            "pending": 0, "refBy": None}
+
+async def flush_loop():
+    global dirty
+    while True:
+        await asyncio.sleep(10)
+        if dirty:
+            dirty = False
+            tmp = DB_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(db, f, ensure_ascii=False)
+            os.replace(tmp, DB_PATH)
+
+def check_init(init_data):
+    """Проверка подписи Telegram: без неё любой мог бы писать чужие сохранения."""
+    try:
+        d = dict(parse_qsl(init_data, keep_blank_values=True))
+        h = d.pop("hash")
+        s = "\n".join(f"{k}={v}" for k, v in sorted(d.items()))
+        key = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+        if not hmac.compare_digest(hmac.new(key, s.encode(), hashlib.sha256).hexdigest(), h):
+            return None
+        if time.time() - int(d.get("auth_date", 0)) > 86400 * 7:
+            return None
+        return json.loads(d["user"])
+    except Exception:
+        return None
+
+HTML_PAGE = r"""
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Pumpkin Mega</title>
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <style>
-        @import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@400;600;800&display=swap');
-        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Montserrat', sans-serif; user-select: none; -webkit-tap-highlight-color: transparent; }
-        body { background-color: #1a0f00; color: white; overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
-        
-        .header { display: flex; justify-content: space-between; padding: 15px 20px; background: rgba(0,0,0,0.5); border-bottom: 2px solid #ff8c00; }
-        .header div { font-size: 12px; font-weight: 600; color: #ffa500; }
-        .header span { color: white; font-weight: 800; display: block; font-size: 16px; margin-top: 4px; }
-
-        .screen { flex: 1; display: none; flex-direction: column; align-items: center; padding: 20px 15px; position: relative; overflow-y: auto; }
-        .screen.active { display: flex; }
-
-        .balance { font-size: 48px; font-weight: 800; margin-bottom: 5px; text-shadow: 0 0 15px rgba(255,140,0,0.8); margin-top: 10px; cursor: pointer; color: #ffa500; }
-        .sub-balance { font-size: 14px; color: #ffa500; margin-bottom: 15px; }
-        
-        .energy-container { display: flex; align-items: center; gap: 5px; margin-bottom: 15px; background: #2b1500; padding: 8px 15px; border-radius: 20px; border: 1px solid #ff8c00; }
-        .energy-text { font-size: 16px; font-weight: 800; color: #ffa500; }
-        
-        .circle-container { position: relative; width: 240px; height: 240px; display: flex; justify-content: center; align-items: center; }
-        .glow-ring { position: absolute; width: 100%; height: 100%; border-radius: 50%; background: conic-gradient(from 0deg, #ff8c00, #ff4500, #ff8c00); animation: spin 3s linear infinite; filter: blur(12px); opacity: 0.8; }
-        .pumpkin-btn { position: relative; width: 220px; height: 220px; border-radius: 50%; background: #2b1500; border: 4px solid #ff8c00; display: flex; justify-content: center; align-items: center; font-size: 110px; cursor: pointer; transition: transform 0.1s; box-shadow: inset 0 0 30px rgba(0,0,0,0.9); z-index: 2; }
-        .pumpkin-btn:active { transform: scale(0.92); }
-        
-        .coin-anim { position: absolute; font-size: 24px; font-weight: 800; color: #ffa500; pointer-events: none; animation: floatUp 0.8s ease-out forwards; z-index: 10; text-shadow: 0 0 5px black; }
-        @keyframes floatUp { 0% { opacity: 1; transform: translateY(0) scale(1); } 100% { opacity: 0; transform: translateY(-100px) scale(1.5); } }
-        @keyframes spin { 100% { transform: rotate(360deg); } }
-
-        .progress-container { width: 90%; margin-top: 20px; }
-        .progress-info { display: flex; justify-content: space-between; font-size: 12px; color: #ffa500; margin-bottom: 8px; }
-        .progress-bg { width: 100%; height: 12px; background: #2b1500; border-radius: 6px; overflow: hidden; border: 1px solid #ff8c00;}
-        .progress-fill { width: 0%; height: 100%; background: linear-gradient(90deg, #ff4500, #ffa500); border-radius: 6px; transition: width 0.3s; }
-
-        .energy-bar-bg { width: 100%; height: 8px; background: #2b1500; border-radius: 4px; overflow: hidden; border: 1px solid #ff8c00; margin-bottom: 20px;}
-        .energy-bar-fill { width: 100%; height: 100%; background: #00b894; border-radius: 4px; transition: width 0.3s; }
-
-        .menu { display: flex; flex-direction: column; width: 100%; gap: 15px; }
-        .card { background: #2b1500; border: 1px solid #ff8c00; border-radius: 16px; padding: 15px; text-align: center; }
-        .card h2 { font-size: 18px; margin-bottom: 8px; color: #ffa500; }
-        .card p { font-size: 13px; color: #d3d3d3; margin-bottom: 12px; }
-        .btn { background: #ff8c00; color: black; font-weight: 800; border: none; padding: 12px 15px; border-radius: 10px; font-size: 15px; cursor: pointer; width: 100%; transition: 0.2s; }
-        .btn:active { background: #ffa500; transform: scale(0.98); }
-        .btn:disabled { background: #444; color: #888; cursor: not-allowed; transform: none; }
-
-        .shop-tabs { display: flex; width: 100%; margin-bottom: 15px; gap: 5px; }
-        .shop-tab { flex: 1; padding: 10px; background: #2b1500; color: #ffa500; border: 1px solid #ff8c00; border-radius: 8px; font-weight: 600; }
-        .shop-tab.active { background: #ff8c00; color: black; }
-        .shop-content { width: 100%; display: none; flex-direction: column; gap: 10px; }
-        .shop-content.active { display: flex; }
-        .shop-item { display: flex; align-items: center; justify-content: space-between; background: #2b1500; border: 1px solid #ff8c00; border-radius: 12px; padding: 10px; }
-        .shop-emoji { font-size: 35px; width: 50px; text-align: center; }
-        .shop-info { flex: 1; margin-left: 10px; text-align: left; }
-        .shop-info h3 { font-size: 14px; margin-bottom: 3px; color: #ffa500;}
-        .shop-info p { font-size: 12px; color: #ffa500; font-weight: 800; }
-        .buy-btn { width: auto; padding: 8px 12px; font-size: 12px; border-radius: 6px; }
-        .equip-btn { background: #00b894; color: white; }
-
-        .task-item { display: flex; justify-content: space-between; align-items: center; background: #2b1500; padding: 12px; border-radius: 10px; margin-bottom: 8px; width: 100%; border: 1px solid #ff8c00;}
-        .task-info { text-align: left; }
-        .task-info h4 { font-size: 14px; margin-bottom: 2px; color: #ffa500;}
-        .task-info p { font-size: 11px; color: #d3d3d3; }
-
-        .nav-bar { display: flex; justify-content: space-around; padding: 10px 2px; background: #1a0f00; border-top: 2px solid #ff8c00; }
-        .nav-item { display: flex; flex-direction: column; align-items: center; font-size: 9px; color: #886644; cursor: pointer; transition: 0.2s; width: 20%; }
-        .nav-item.active { color: #ffa500; }
-        .nav-item span { font-size: 20px; margin-bottom: 2px; }
-
-        .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.9); z-index: 100; justify-content: center; align-items: center; flex-direction: column; }
-        .modal input { padding: 12px; font-size: 18px; border-radius: 8px; border: 2px solid #ff8c00; text-align: center; background: #2b1500; color: white; width: 180px; margin-bottom: 15px; }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Pumpkin Mega</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700;900&family=Manrope:wght@500;700;800&display=swap');
+:root{--bg:#12061f;--panel:rgba(255,255,255,.07);--line:rgba(255,160,60,.28);--or:#ff9a1f;--or2:#ff5a1f;--vi:#8b3dff;--tx:#fff3e6;--mu:#b99cd6;--ok:#2fe0a0}
+*{box-sizing:border-box;margin:0;padding:0;font-family:'Manrope',sans-serif;user-select:none;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+body{background:radial-gradient(120% 70% at 50% 0%,#3a0f5e 0%,var(--bg) 60%);color:var(--tx);height:100dvh;overflow:hidden;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
+h1,h2,.num{font-family:'Unbounded',sans-serif}
+#fx{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:0}
+#fx span{position:absolute;top:-10%;opacity:.14;animation:drift linear infinite}
+@keyframes drift{to{transform:translateY(120vh) rotate(360deg)}}
+.header{position:relative;z-index:2;display:flex;gap:8px;padding:10px 12px}
+.pill{flex:1;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:8px 10px;backdrop-filter:blur(8px)}
+.pill small{display:block;font-size:10px;color:var(--mu);font-weight:700}
+.pill b{font-size:13px;font-weight:800;display:block;margin-top:2px;white-space:nowrap}
+.screen{position:relative;z-index:1;flex:1;display:none;flex-direction:column;align-items:center;padding:8px 14px 16px;overflow-y:auto;gap:12px}
+.screen.active{display:flex}
+.balance{font-family:'Unbounded';font-size:42px;font-weight:900;margin-top:4px;background:linear-gradient(180deg,#ffe2a8,var(--or) 55%,var(--or2));-webkit-background-clip:text;color:transparent;filter:drop-shadow(0 0 14px rgba(255,140,0,.5))}
+.sub{font-size:12px;color:var(--mu);margin-top:-8px}
+.stage{position:relative;width:min(270px,70vw);aspect-ratio:1;display:grid;place-items:center;margin:4px 0}
+.ring{position:absolute;inset:-6px;border-radius:50%;background:conic-gradient(from 0deg,var(--or),var(--vi),var(--or2),var(--or));animation:spin 4s linear infinite;filter:blur(16px);opacity:.75}
+.frenzy .ring{animation-duration:.8s;opacity:1}
+@keyframes spin{to{transform:rotate(360deg)}}
+.pump{position:relative;z-index:2;width:90%;height:90%;border-radius:50%;background:radial-gradient(circle at 35% 30%,#4a1a78,#1b0a2e 70%);border:3px solid var(--or);display:grid;place-items:center;font-size:min(130px,32vw);box-shadow:inset 0 0 40px rgba(0,0,0,.8),0 0 30px rgba(255,120,0,.35);animation:breathe 3s ease-in-out infinite;cursor:pointer;touch-action:none}
+.pump.hit{animation:none;transform:scale(.93) rotate(var(--r,0deg))}
+@keyframes breathe{50%{transform:scale(1.03)}}
+.fl{position:fixed;z-index:50;font-family:'Unbounded';font-weight:900;font-size:22px;color:#ffd27a;pointer-events:none;text-shadow:0 2px 8px #000;animation:up .9s ease-out forwards}
+.fl.crit{color:#ff5a7a;font-size:30px}
+@keyframes up{to{opacity:0;transform:translateY(-110px) scale(1.4)}}
+.bars{width:100%;display:flex;flex-direction:column;gap:10px}
+.row{display:flex;justify-content:space-between;font-size:12px;color:var(--mu);font-weight:700;margin-bottom:5px}
+.bar{height:10px;background:rgba(0,0,0,.4);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;border-radius:6px;transition:width .25s}
+#lvbar{background:linear-gradient(90deg,var(--vi),var(--or))}
+#enbar{background:linear-gradient(90deg,#17c98f,#7dffd0)}
+.card{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:14px;backdrop-filter:blur(8px)}
+.card h2{font-size:14px;margin-bottom:6px;color:var(--or)}
+.card p{font-size:12px;color:var(--mu);line-height:1.4}
+.btn{background:linear-gradient(180deg,var(--or),var(--or2));color:#1b0a00;font-weight:800;border:0;padding:12px;border-radius:12px;font-size:14px;width:100%;cursor:pointer;box-shadow:0 4px 0 #a33a00}
+.btn:active{transform:translateY(3px);box-shadow:0 1px 0 #a33a00}
+.btn:disabled{background:#3b2c4d;color:#8c7aa3;box-shadow:none}
+.btn.sm{width:auto;padding:9px 12px;font-size:12px;white-space:nowrap}
+.btn.green{background:linear-gradient(180deg,#2fe0a0,#12a877);box-shadow:0 4px 0 #0a6a4b;color:#032}
+.btn.red{background:#e74c3c;box-shadow:none;color:#fff}
+.item{width:100%;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:10px}
+.item .em{font-size:32px;width:46px;text-align:center}
+.item .in{flex:1;min-width:0}
+.item h3{font-size:13px}
+.item p{font-size:11px;color:var(--mu);margin-top:2px}
+.tabs{display:flex;gap:6px;width:100%}
+.tab{flex:1;padding:10px 4px;background:var(--panel);color:var(--mu);border:1px solid var(--line);border-radius:12px;font-weight:800;font-size:12px}
+.tab.active{background:var(--or);color:#1b0a00}
+.list{width:100%;display:none;flex-direction:column;gap:8px}.list.active{display:flex}
+.wheelbox{position:relative;width:230px;height:230px;margin:10px auto}
+.wheelbox .ptr{position:absolute;top:-16px;left:50%;transform:translateX(-50%);font-size:30px;z-index:3;filter:drop-shadow(0 2px 4px #000)}
+#wheel{width:100%;height:100%;border-radius:50%;border:5px solid var(--or);box-shadow:0 0 30px rgba(255,140,0,.4);transition:transform 4.2s cubic-bezier(.12,.7,.1,1)}
+.legend{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+.legend span{font-size:11px;font-weight:800;background:var(--panel);border-radius:8px;padding:4px 8px}
+.nav{position:relative;z-index:5;display:flex;justify-content:space-around;margin:0 10px calc(10px + env(safe-area-inset-bottom));padding:8px 4px;background:rgba(30,10,50,.8);border:1px solid var(--line);border-radius:22px;backdrop-filter:blur(14px)}
+.nv{flex:1;display:flex;flex-direction:column;align-items:center;font-size:10px;font-weight:800;color:var(--mu);gap:2px;padding:4px 0;border-radius:14px}
+.nv span{font-size:21px}.nv.active{color:var(--or);background:rgba(255,154,31,.12)}
+#toast{position:fixed;left:50%;top:70px;transform:translate(-50%,-30px);background:#2a0e47;border:1px solid var(--or);border-radius:14px;padding:10px 16px;font-weight:800;font-size:13px;z-index:99;opacity:0;transition:.3s;max-width:88vw;text-align:center}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+#banner{position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:60;background:linear-gradient(90deg,var(--vi),var(--or2));padding:6px 16px;border-radius:20px;font-family:'Unbounded';font-size:12px;font-weight:900;display:none}
+#gold{position:fixed;z-index:40;font-size:46px;display:none;animation:bob 1s ease-in-out infinite;filter:drop-shadow(0 0 12px gold)}
+@keyframes bob{50%{transform:translateY(-10px) scale(1.12)}}
+.top{display:flex;justify-content:space-between;font-size:13px;font-weight:700;padding:7px 0;border-bottom:1px solid var(--line)}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
 </head>
 <body>
+<div id="fx"></div><div id="toast"></div><div id="banner">🔥 ТЫКВЕННЫЙ БУМ x5</div><div id="gold">🌟</div>
 
-    <div class="header">
-        <div>Уровень <span id="top-level">1</span></div>
-        <div>Пассив: <span id="top-passive">0</span>/сек</div>
-        <div>Монеты <span id="top-balance">0</span></div>
-    </div>
+<div class="header">
+  <div class="pill"><small id="lvname">Семечко</small><b>Ур. <span id="lv">1</span></b></div>
+  <div class="pill"><small>Пассив</small><b>+<span id="ps">0</span>/с</b></div>
+  <div class="pill"><small>За клик</small><b>+<span id="tp">1</span></b></div>
+</div>
 
-    <div id="screen-mine" class="screen active">
-        <div class="balance" id="balance" onclick="secretClick()">0</div>
-        <div class="sub-balance">монет</div>
-        
-        <div class="energy-container">
-            <span>⚡️</span>
-            <div class="energy-text" id="energy-text">100 / 100</div>
-        </div>
+<div id="screen-mine" class="screen active">
+  <div class="balance" id="bal">0</div><div class="sub">монет</div>
+  <div class="stage" id="stage"><div class="ring"></div><div class="pump" id="pump">🎃</div></div>
+  <div class="bars">
+    <div><div class="row"><span>До следующего уровня</span><span id="lvtxt"></span></div><div class="bar"><i id="lvbar"></i></div></div>
+    <div><div class="row"><span>⚡ Энергия</span><span id="entxt"></span></div><div class="bar"><i id="enbar"></i></div></div>
+  </div>
+</div>
 
-        <div class="circle-container" id="click-area">
-            <div class="glow-ring"></div>
-            <div class="pumpkin-btn" id="pumpkin">🎃</div>
-        </div>
+<div id="screen-games" class="screen">
+  <h2 style="font-size:18px">🎰 Колесо фортуны</h2>
+  <p class="sub" style="margin:0">Одна попытка — 1 000 монет</p>
+  <div class="wheelbox"><div class="ptr">🔻</div><div id="wheel"></div></div>
+  <div class="legend" id="legend"></div>
+  <button class="btn" id="spinbtn" onclick="spinWheel()">Крутить за 1 000 💰</button>
+</div>
 
-        <div class="progress-container">
-            <div class="progress-info">
-                <span>До след. уровня</span>
-                <span id="progress-text">0 / 100</span>
-            </div>
-            <div class="progress-bg"><div class="progress-fill" id="progress-bar"></div></div>
-            <div class="energy-bar-bg" style="margin-top: 15px;"><div class="energy-bar-fill" id="energy-bar"></div></div>
-        </div>
-    </div>
+<div id="screen-tasks" class="screen">
+  <div class="card" style="text-align:center">
+    <h2>🎁 Ежедневный подарок</h2>
+    <p id="streak"></p>
+    <div style="font-size:54px;margin:8px 0" id="giftem">🎁</div>
+    <button class="btn" id="dailybtn" onclick="openDaily()">Забрать</button>
+    <p id="dailytimer" style="margin-top:8px"></p>
+  </div>
+  <div id="tasks" style="width:100%;display:flex;flex-direction:column;gap:8px"></div>
+</div>
 
-    <div id="screen-games" class="screen">
-        <h2 style="margin-bottom: 5px; color: #ffa500;">🎰 Колесо Фортуны</h2>
-        <p style="font-size: 12px; color: #d3d3d3; margin-bottom: 15px;">Крути за 1000 монет и выигрывай до 50 000!</p>
-        <div class="wheel-wrapper" style="position: relative; width: 200px; height: 200px; margin: 15px auto;">
-            <div class="wheel-pointer" style="position: absolute; top: -15px; left: 50%; transform: translateX(-50%); font-size: 30px; z-index: 10;">🔻</div>
-            <div class="wheel" id="wheel" style="width: 100%; height: 100%; border-radius: 50%; border: 5px solid #ffa500; background: conic-gradient(#ff4757 0 60deg, #2ed573 60deg 120deg, #1e90ff 120deg 180deg, #ffa502 180deg 240deg, #9b59b6 240deg 300deg, #ff4757 300deg 360deg); transition: transform 4s cubic-bezier(0.25, 0.1, 0.25, 1);"></div>
-        </div>
-        <button class="btn" style="margin-top: 20px;" id="btn-spin" onclick="spinWheel()">Крутить (1000 💰)</button>
-    </div>
+<div id="screen-shop" class="screen">
+  <div class="tabs">
+    <button class="tab active" onclick="shopTab('up',this)">Улучшения</button>
+    <button class="tab" onclick="shopTab('farm',this)">Фермы</button>
+    <button class="tab" onclick="shopTab('skin',this)">Тыквы</button>
+  </div>
+  <div id="shop-up" class="list active"></div>
+  <div id="shop-farm" class="list"></div>
+  <div id="shop-skin" class="list"></div>
+</div>
 
-    <div id="screen-tasks" class="screen">
-        <h2 style="margin-bottom: 15px; color: #ffa500;">📋 Задания и Бонус</h2>
-        <div class="card" style="width: 100%; margin-bottom: 15px;">
-            <h2>🎁 Ежедневный подарок</h2>
-            <div style="font-size: 50px; margin: 10px 0; cursor: pointer;" id="daily-box" onclick="openDailyBox()">🎁</div>
-            <button class="btn" id="btn-daily" onclick="openDailyBox()">Открыть</button>
-            <p class="timer-text" id="timer-text" style="font-size: 12px; margin-top: 8px; color: #ffa500;"></p>
-        </div>
-        <div style="width: 100%; text-align: left;">
-            <h3 style="font-size: 14px; margin-bottom: 10px; color: #d3d3d3;">Ежедневные задания:</h3>
-            <div id="tasks-list"></div>
-        </div>
-    </div>
+<div id="screen-friends" class="screen">
+  <div class="card"><h2>👥 Приглашай друзей</h2>
+    <p style="margin-bottom:10px">За каждого друга: <b>+50 000 монет</b> и <b>+5 к пассиву</b> навсегда. Друг получит 10 000 монет на старте.</p>
+    <button class="btn" onclick="invite()">Пригласить друга</button>
+    <p style="margin-top:8px">Приглашено: <b id="fc">0</b></p></div>
+  <div class="card"><h2>🏆 Топ игроков</h2><div id="top"><p>Загрузка…</p></div></div>
+</div>
 
-    <div id="screen-shop" class="screen">
-        <div class="shop-tabs">
-            <button class="shop-tab active" onclick="switchShopTab('skins', this)">Тыквы</button>
-            <button class="shop-tab" onclick="switchShopTab('boosts', this)">Бусты</button>
-            <button class="shop-tab" onclick="switchShopTab('cards', this)">Фермы</button>
-        </div>
-        <div id="shop-skins" class="shop-content active"></div>
-        <div id="shop-boosts" class="shop-content">
-            <div class="card">
-                <h2>🚀 Турбо-клик</h2>
-                <p>+1 к силе клика. (Цена: <span id="boost-cost">1000</span>)</p>
-                <button class="btn" onclick="buyBoost()">Купить</button>
-            </div>
-        </div>
-        <div id="shop-cards" class="shop-content"></div>
-    </div>
+<div id="screen-admin" class="screen">
+  <h2 style="font-size:16px">🔧 Админ-панель</h2>
+  <button class="btn" onclick="adm('coins')">💰 +1 000 000 монет</button>
+  <button class="btn" onclick="adm('skins')">👑 Открыть все тыквы</button>
+  <button class="btn" onclick="adm('power')">⚡ +100 к силе клика</button>
+  <button class="btn" onclick="adm('passive')">📈 +100 к пассиву</button>
+  <button class="btn green" onclick="adm('energy')">🔋 Полная энергия</button>
+  <button class="btn red" onclick="adm('reset')">🗑 Полный сброс</button>
+</div>
 
-    <div id="screen-friends" class="screen">
-        <div class="menu">
-            <div class="card">
-                <h2>👥 Приглашай друзей</h2>
-                <p>За друга ты получаешь <b>+50,000 монет</b> и +5 к пассиву!</p>
-                <button class="btn" onclick="inviteFriend()">Пригласить друга</button>
-            </div>
-            <div class="card">
-                <h2>Твои рефералы</h2>
-                <p>Приглашено: <b id="friends-count">0</b></p>
-            </div>
-        </div>
-    </div>
+<div class="nav">
+  <div class="nv active" onclick="tab('mine',this)"><span>🎃</span>Тап</div>
+  <div class="nv" onclick="tab('games',this)"><span>🎰</span>Колесо</div>
+  <div class="nv" onclick="tab('tasks',this)"><span>📋</span>Задания</div>
+  <div class="nv" onclick="tab('shop',this)"><span>🛒</span>Магазин</div>
+  <div class="nv" onclick="tab('friends',this)"><span>👥</span>Друзья</div>
+  <div class="nv" id="nv-admin" style="display:none" onclick="tab('admin',this)"><span>🔧</span>Админ</div>
+</div>
 
-    <div id="screen-admin" class="screen">
-        <h2 style="margin-bottom: 20px; color: #ffa500;">🔧 Админ-панель</h2>
-        <div class="menu">
-            <button class="btn" onclick="adminAddCoins()">💰 Выдать 1 000 000 монет</button>
-            <button class="btn" onclick="adminUnlockSkins()">👑 Открыть все тыквы</button>
-            <button class="btn" onclick="adminMaxPower()">⚡️ +100 к силе клика</button>
-            <button class="btn" onclick="adminMaxPassive()">📈 +100 к пассиву</button>
-            <button class="btn" onclick="adminRefillEnergy()" style="background:#00b894; color:white;">🔋 Восстановить энергию</button>
-            <button class="btn" onclick="adminMaxEnergy()" style="background:#00b894; color:white;">🔋 +100 к макс. энергии</button>
-            <button class="btn" style="background:#e74c3c; color:white;" onclick="adminReset()">🗑 Полный сброс</button>
-        </div>
-    </div>
+<script>
+const tg=Telegram.WebApp;tg.ready();tg.expand();
+try{tg.setHeaderColor('#12061f');tg.setBackgroundColor('#12061f')}catch(e){}
+const $=id=>document.getElementById(id);
+const fmt=n=>{n=Math.floor(n);if(n<1e4)return n.toLocaleString('ru');for(const[s,v]of[['B',1e9],['M',1e6],['K',1e3]])if(n>=v)return(n/v).toFixed(n>=v*100?0:1).replace('.0','')+s};
+const hap=t=>{try{tg.HapticFeedback.impactOccurred(t||'light')}catch(e){}};
+let tT;function toast(m){const t=$('toast');t.innerText=m;t.classList.add('show');clearTimeout(tT);tT=setTimeout(()=>t.classList.remove('show'),2200)}
 
-    <div class="nav-bar">
-        <div class="nav-item active" onclick="switchTab('mine', this)"><span>🏠</span>Кликер</div>
-        <div class="nav-item" onclick="switchTab('games', this)"><span>🎰</span>Рулетка</div>
-        <div class="nav-item" onclick="switchTab('tasks', this)"><span>📋</span>Таски</div>
-        <div class="nav-item" onclick="switchTab('shop', this)"><span>🛒</span>Магазин</div>
-        <div class="nav-item" onclick="switchTab('friends', this)"><span>👥</span>Друзья</div>
-        <div class="nav-item" id="nav-admin" style="display:none;" onclick="switchTab('admin', this)"><span>🔧</span>Админ</div>
-    </div>
+const SKINS=[{id:"default",name:"Обычная тыква",emoji:"🎃",price:0},{id:"rich",name:"Золотая тыква",emoji:"🤑",price:50000},{id:"ghost",name:"Тыква-призрак",emoji:"👻",price:250000},{id:"ninja",name:"Тыква-ниндзя",emoji:"🥷",price:500000},{id:"king",name:"Король тыкв",emoji:"👑",price:5000000},{id:"cyborg",name:"Кибер-тыква",emoji:"🤖",price:100000000}];
+const FARMS=[{id:"card1",name:"Тыквенная ферма",emoji:"🌾",price:100000,income:5},{id:"card2",name:"Завод сока",emoji:"🏭",price:500000,income:50},{id:"card3",name:"Крипто-бахча",emoji:"🪙",price:2000000,income:300},{id:"card4",name:"Космическая тыква",emoji:"🚀",price:10000000,income:2000}];
+const UPS=[{id:"power",name:"Турбо-клик",emoji:"🚀",d:"+1 к силе клика",base:500,m:1.75,max:300},{id:"energy",name:"Большой бак",emoji:"🔋",d:"+50 к макс. энергии",base:400,m:1.7,max:100},{id:"regen",name:"Быстрая зарядка",emoji:"⚡",d:"+1 энергии в секунду",base:1500,m:2.2,max:10},{id:"crit",name:"Меткий удар",emoji:"💥",d:"+1% шанс крита (x5)",base:2000,m:1.9,max:30}];
+const TASKS=[{id:"t1",name:"Тапнуть 1000 раз",goal:1000,k:"totalTaps",r:10000},{id:"t2",name:"Тапнуть 20 000 раз",goal:20000,k:"totalTaps",r:150000},{id:"t3",name:"Купить 5 улучшений",goal:5,k:"upgradesBought",r:50000},{id:"t4",name:"Пригласить друга",goal:1,k:"friends",r:100000},{id:"t5",name:"Крутить колесо 5 раз",goal:5,k:"spins",r:25000},{id:"t6",name:"Достичь 5 уровня",goal:5,k:"level",r:200000}];
+const TITLES=["Семечко","Росток","Тыковка","Фермер","Тыквенный барон","Король Хэллоуина","Легенда"];
+const DEF={balance:0,totalEarned:0,level:1,taps:0,tapsRequired:100,friends:0,lastDaily:0,streak:0,inventory:["default"],equippedSkin:"default",lastLogin:0,farms:{},up:{power:0,energy:0,regen:0,crit:0},claimed:[],totalTaps:0,upgradesBought:0,spins:0,energy:100,refPassive:0,adminPower:0,adminPassive:0};
+let S=JSON.parse(JSON.stringify(DEF)),isAdmin=false,botName='',frenzyUntil=0;
 
-    <div id="secret-modal" class="modal">
-        <h2 style="margin-bottom: 20px; color: #ffa500;">Секретный код</h2>
-        <input type="password" id="secret-input" placeholder="******">
-        <button class="btn" style="width: 180px;" onclick="checkSecret()">Войти</button>
-        <button class="btn" style="width: 180px; background: #444; color: white; margin-top: 10px;" onclick="closeSecretModal()">Отмена</button>
-    </div>
+function merge(d){
+  const o={...JSON.parse(JSON.stringify(DEF)),...d};
+  o.up={...DEF.up,...(d.up||{})};
+  if(!d.up&&d.tapPower)o.up.power=Math.max(0,d.tapPower-1);          // миграция старых сохранений
+  if(d.cardsOwned&&!d.farms){o.farms={};d.cardsOwned.forEach(i=>o.farms[i]=1)}
+  if(d.claimedTasks&&!d.claimed)o.claimed=[];
+  return o;
+}
+const maxEn=()=>100+S.up.energy*50, regen=()=>1+S.up.regen, crit=()=>.03+S.up.crit*.01;
+const tapVal=()=>1+S.up.power+S.adminPower;
+const passive=()=>FARMS.reduce((a,f)=>a+(S.farms[f.id]||0)*f.income,0)+S.refPassive+S.adminPassive;
+const gain=v=>{S.balance+=v;S.totalEarned+=v};
 
-    <script>
-        let tg = window.Telegram.WebApp;
-        tg.expand();
-        tg.ready();
+async function api(p,o={}){o.headers={'Content-Type':'application/json','X-Init':tg.initData||''};const r=await fetch(p,o);if(r.status==403)throw 'auth';return r.json()}
 
-        const skins = [
-            { id: "default", name: "Обычная тыква", emoji: "🎃", price: 0 },
-            { id: "rich", name: "Золотая тыква", emoji: "🤑", price: 50000 },
-            { id: "ninja", name: "Тыква-ниндзя", emoji: "🥷", price: 500000 },
-            { id: "king", name: "Король тыкв", emoji: "👑", price: 5000000 },
-            { id: "cyborg", name: "Кибер-тыква", emoji: "🤖", price: 100000000 }
-        ];
-        
-        const cards = [
-            { id: "card1", name: "Тыквенная ферма", emoji: "🌾", price: 100000, income: 5 },
-            { id: "card2", name: "Завод сока", emoji: "🏭", price: 500000, income: 50 },
-            { id: "card3", name: "Крипто-бахча", emoji: "🪙", price: 2000000, income: 300 },
-            { id: "card4", name: "Космическая тыква", emoji: "🚀", price: 10000000, income: 2000 }
-        ];
+(async()=>{
+  try{
+    const r=await api('/api/load');isAdmin=r.admin;botName=r.bot;
+    if(r.data)S=merge(r.data);
+    if(r.bonus){gain(r.bonus);setTimeout(()=>toast('🎁 Бонус за приглашение: '+fmt(r.bonus)),600)}
+  }catch(e){toast('Открой игру через бота в Telegram')}
+  const now=Date.now();
+  if(S.lastLogin){
+    const sec=Math.min((now-S.lastLogin)/1000,10800);   // оффлайн максимум 3 часа
+    if(sec>10){S.energy=Math.min(maxEn(),S.energy+sec*regen());
+      if(passive()>0){const e=Math.floor(sec*passive());gain(e);setTimeout(()=>toast('💤 Пока тебя не было: +'+fmt(e)+' 💰'),900)}}
+  }
+  S.lastLogin=now;
+  if(isAdmin)$('nv-admin').style.display='flex';
+  buildFx();buildWheel();renderAll();spawnGold();
+  setInterval(()=>{if(S.energy<maxEn())S.energy=Math.min(maxEn(),S.energy+regen());gain(passive());ui()},1000);
+  setInterval(save,5000);setInterval(daily,1000);
+})();
 
-        const tasksData = [
-            { id: "t1", name: "Тапнуть 1000 раз", goal: 1000, type: "totalTaps", reward: 10000 },
-            { id: "t2", name: "Купить 3 буста", goal: 3, type: "boostsBought", reward: 50000 },
-            { id: "t3", name: "Пригласить друга", goal: 1, type: "friends", reward: 100000 }
-        ];
+function save(){S.lastLogin=Date.now();api('/api/save',{method:'POST',body:JSON.stringify({data:S})}).catch(()=>{})}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)save()});
 
-        const levelEmojis = ["🎃", "🔥", "👻", "🧙‍♂️", "🌟", "👑"];
+function ui(){
+  $('bal').innerText=fmt(S.balance);$('lv').innerText=S.level;$('lvname').innerText=TITLES[Math.min(S.level-1,TITLES.length-1)];
+  $('ps').innerText=fmt(passive());$('tp').innerText=fmt(tapVal());
+  $('lvtxt').innerText=fmt(S.taps)+' / '+fmt(S.tapsRequired);$('lvbar').style.width=Math.min(100,S.taps/S.tapsRequired*100)+'%';
+  $('entxt').innerText=Math.floor(S.energy)+' / '+maxEn();$('enbar').style.width=Math.min(100,S.energy/maxEn()*100)+'%';
+  $('stage').classList.toggle('frenzy',Date.now()<frenzyUntil);
+  $('banner').style.display=Date.now()<frenzyUntil?'block':'none';
+  const sk=SKINS.find(s=>s.id===S.equippedSkin);
+  $('pump').innerText=S.equippedSkin!=="default"&&sk?sk.emoji:["🎃","🔥","👻","🧙","🌟","👑"][Math.min(S.level-1,5)];
+}
+function renderAll(){ui();renderShop();renderTasks();daily();$('fc').innerText=S.friends}
 
-        let state = {
-            balance: 0, level: 1, taps: 0, tapsRequired: 100, tapPower: 1, 
-            friends: 0, boostCost: 1000, lastDaily: 0,
-            inventory: ["default"], equippedSkin: "default",
-            lastLogin: Date.now(), passiveIncome: 0, 
-            cardsOwned: [], claimedTasks: [],
-            totalTaps: 0, boostsBought: 0,
-            energy: 100, maxEnergy: 100
-        };
+// ===== ТАП =====
+function tap(x,y){
+  if(S.energy<1){toast('😴 Энергия кончилась — подожди или прокачай зарядку');return}
+  const c=Math.random()<crit(),v=tapVal()*(Date.now()<frenzyUntil?5:1)*(c?5:1);
+  gain(v);S.energy-=1;S.taps++;S.totalTaps++;
+  if(S.taps>=S.tapsRequired){S.taps=0;S.level++;S.tapsRequired=Math.floor(S.tapsRequired*2.5);const b=S.level*5000;gain(b);toast('🎉 Уровень '+S.level+'! +'+fmt(b)+' 💰');hap('heavy');renderTasks()}
+  const f=document.createElement('div');f.className='fl'+(c?' crit':'');f.innerText=(c?'💥 ':'+')+fmt(v);
+  f.style.left=(x-20)+'px';f.style.top=(y-30)+'px';document.body.appendChild(f);setTimeout(()=>f.remove(),900);
+  hap(c?'rigid':'light');ui();
+}
+$('pump').addEventListener('pointerdown',e=>{e.preventDefault();const p=$('pump');p.style.setProperty('--r',((e.offsetX/p.offsetWidth-.5)*8)+'deg');p.classList.add('hit');tap(e.clientX,e.clientY)});
+['pointerup','pointerleave','pointercancel'].forEach(t=>$('pump').addEventListener(t,()=>$('pump').classList.remove('hit')));
 
-        let uid = tg.initDataUnsafe?.user?.id || 12345;
-        let secretTapCount = 0;
-        let secretTapTimer = null;
+// ===== ЗОЛОТАЯ ЗВЕЗДА (x5 на 10 сек) =====
+function spawnGold(){
+  setTimeout(()=>{
+    const g=$('gold');
+    if($('screen-mine').classList.contains('active')){
+      g.style.left=(30+Math.random()*(innerWidth-110))+'px';g.style.top=(130+Math.random()*(innerHeight*.45))+'px';g.style.display='block';
+      g.onpointerdown=()=>{g.style.display='none';frenzyUntil=Date.now()+10000;hap('heavy');toast('🔥 Тыквенный бум! x5 на 10 секунд');setTimeout(ui,10100)};
+      setTimeout(()=>g.style.display='none',6000);
+    }
+    spawnGold();
+  },40000+Math.random()*50000);
+}
 
-        fetch('/api/load?user_id=' + uid)
-            .then(r => r.json())
-            .then(data => {
-                if(data && data.balance !== undefined) {
-                    state = Object.assign(state, data);
-                    if (!state.inventory) state.inventory = ["default"];
-                    if (!state.equippedSkin) state.equippedSkin = "default";
-                    if (!state.claimedTasks) state.claimedTasks = [];
-                    if (!state.cardsOwned) state.cardsOwned = [];
-                    if (state.energy === undefined) state.energy = 100;
-                    if (state.maxEnergy === undefined) state.maxEnergy = 100;
-                }
-                
-                let now = Date.now();
-                let offlineSeconds = Math.floor((now - state.lastLogin) / 1000);
-                if (offlineSeconds > 10 && state.passiveIncome > 0) {
-                    let earned = offlineSeconds * state.passiveIncome;
-                    state.balance += earned;
-                    setTimeout(() => tg.showAlert(`💤 Пока тебя не было, тыквы заработали: ${earned.toLocaleString()} 💰`), 1000);
-                }
-                state.lastLogin = now;
+// ===== ВКЛАДКИ =====
+function tab(id,el){
+  document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));
+  document.querySelectorAll('.nv').forEach(n=>n.classList.remove('active'));
+  $('screen-'+id).classList.add('active');el.classList.add('active');
+  if(id==='friends')loadTop();if(id==='shop')renderShop();if(id==='tasks')renderTasks();
+}
 
-                updateUI();
-                startPassiveIncome();
-                startEnergyRegen();
-            })
-            .catch(e => { console.log(e); updateUI(); });
+// ===== КОЛЕСО =====
+const PR=[{v:0,w:36.5,c:'#4a3a5e'},{v:200,w:26,c:'#1e90ff'},{v:500,w:20,c:'#2ed573'},{v:1000,w:12,c:'#ffa502'},{v:5000,w:5,c:'#9b59b6'},{v:50000,w:.5,c:'#ff4757'}];
+let rot=0,spinning=false;
+function buildWheel(){
+  $('wheel').style.background='conic-gradient('+PR.map((p,i)=>p.c+' '+i*60+'deg '+(i+1)*60+'deg').join(',')+')';
+  $('legend').innerHTML=PR.map(p=>'<span style="border-left:4px solid '+p.c+'">'+(p.v?fmt(p.v):'пусто')+'</span>').join('');
+}
+function spinWheel(){
+  if(spinning)return;if(S.balance<1000)return toast('❌ Нужно 1 000 монет');
+  S.balance-=1000;S.spins++;spinning=true;$('spinbtn').disabled=true;ui();
+  let r=Math.random()*PR.reduce((a,p)=>a+p.w,0),i=0;
+  for(;i<PR.length-1;i++){if((r-=PR[i].w)<0)break}
+  const a=i*60+30,delta=((-a-rot)%360+360)%360;
+  rot+=1800+delta+(Math.random()*40-20);
+  $('wheel').style.transform='rotate('+rot+'deg)';
+  setTimeout(()=>{
+    const p=PR[i].v;gain(p);spinning=false;$('spinbtn').disabled=false;
+    toast(p?'🎉 Выигрыш: '+fmt(p)+' 💰':'😢 Пусто. Попробуй ещё');hap(p>=5000?'heavy':'light');
+    renderAll();save();
+  },4300);
+}
 
-        function startPassiveIncome() {
-            setInterval(() => {
-                if (state.passiveIncome > 0) {
-                    state.balance += state.passiveIncome;
-                    document.getElementById('balance').innerText = state.balance.toLocaleString();
-                    document.getElementById('top-balance').innerText = state.balance.toLocaleString();
-                }
-            }, 1000);
-        }
+// ===== ЗАДАНИЯ И ПОДАРОК =====
+const D=864e5;
+function daily(){
+  const left=D-(Date.now()-S.lastDaily),b=$('dailybtn');
+  $('streak').innerText='Серия: '+S.streak+' дн. — чем длиннее серия, тем больше подарок';
+  if(left<=0){b.disabled=false;b.innerText='Забрать подарок';$('dailytimer').innerText='Подарок готов!'}
+  else{b.disabled=true;b.innerText='Уже получен';const h=Math.floor(left/36e5),m=Math.floor(left%36e5/6e4),s=Math.floor(left%6e4/1e3);$('dailytimer').innerText='Следующий через '+h+'ч '+m+'м '+s+'с'}
+}
+function openDaily(){
+  const now=Date.now();if(now-S.lastDaily<D)return;
+  S.streak=(now-S.lastDaily<2*D)?S.streak+1:1;
+  const r=Math.floor((1000+Math.random()*4000)*(1+Math.min(S.streak,14)*.3));
+  gain(r);S.lastDaily=now;hap('heavy');toast('🎁 +'+fmt(r)+' 💰 (серия '+S.streak+')');renderAll();save();
+}
+function renderTasks(){
+  $('tasks').innerHTML=TASKS.map(t=>{
+    const cur=S[t.k]||0,done=cur>=t.goal,cl=S.claimed.includes(t.id);
+    const b=cl?'<b style="color:var(--ok);font-size:12px">✅ Получено</b>':done?'<button class="btn sm" onclick="claim(\''+t.id+'\')">Забрать</button>':'<span style="font-size:11px;color:var(--mu)">'+fmt(Math.min(cur,t.goal))+' / '+fmt(t.goal)+'</span>';
+    return '<div class="item"><div class="in"><h3>'+t.name+'</h3><p>Награда: '+fmt(t.r)+' 💰</p></div>'+b+'</div>';
+  }).join('');
+}
+function claim(id){const t=TASKS.find(x=>x.id===id);if(t&&!S.claimed.includes(id)&&(S[t.k]||0)>=t.goal){S.claimed.push(id);gain(t.r);toast('✅ +'+fmt(t.r)+' 💰');hap('medium');renderAll();save()}}
 
-        function startEnergyRegen() {
-            setInterval(() => {
-                if (state.energy < state.maxEnergy) {
-                    state.energy += 1;
-                    if (state.energy > state.maxEnergy) state.energy = state.maxEnergy;
-                    updateUI();
-                }
-            }, 1000);
-        }
+// ===== МАГАЗИН =====
+function shopTab(t,el){document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));document.querySelectorAll('.list').forEach(x=>x.classList.remove('active'));el.classList.add('active');$('shop-'+t).classList.add('active')}
+const upCost=u=>Math.floor(u.base*Math.pow(u.m,S.up[u.id])),farmCost=f=>Math.floor(f.price*Math.pow(1.5,S.farms[f.id]||0));
+function renderShop(){
+  $('shop-up').innerHTML=UPS.map(u=>{const l=S.up[u.id],mx=l>=u.max;
+    return '<div class="item"><div class="em">'+u.emoji+'</div><div class="in"><h3>'+u.name+' · ур. '+l+'</h3><p>'+u.d+'</p></div>'+(mx?'<b style="font-size:12px">MAX</b>':'<button class="btn sm" onclick="buyUp(\''+u.id+'\')">'+fmt(upCost(u))+' 💰</button>')+'</div>'}).join('');
+  $('shop-farm').innerHTML=FARMS.map(f=>{const n=S.farms[f.id]||0;
+    return '<div class="item"><div class="em">'+f.emoji+'</div><div class="in"><h3>'+f.name+' ×'+n+'</h3><p>+'+fmt(f.income)+' 💰/сек за штуку</p></div><button class="btn sm" onclick="buyFarm(\''+f.id+'\')">'+fmt(farmCost(f))+' 💰</button></div>'}).join('');
+  $('shop-skin').innerHTML=SKINS.map(s=>{const own=S.inventory.includes(s.id),eq=S.equippedSkin===s.id;
+    const b=eq?'<button class="btn sm" disabled>Надета</button>':own?'<button class="btn sm green" onclick="equip(\''+s.id+'\')">Надеть</button>':'<button class="btn sm" onclick="buySkin(\''+s.id+'\')">'+fmt(s.price)+' 💰</button>';
+    return '<div class="item"><div class="em">'+s.emoji+'</div><div class="in"><h3>'+s.name+'</h3><p>'+(own?'Куплена':'Не куплена')+'</p></div>'+b+'</div>'}).join('');
+}
+function spend(p){if(S.balance<p){toast('❌ Не хватает монет');hap('rigid');return false}S.balance-=p;hap('medium');return true}
+function buyUp(id){const u=UPS.find(x=>x.id===id);if(S.up[id]>=u.max||!spend(upCost(u)))return;S.up[id]++;S.upgradesBought++;renderAll();save()}
+function buyFarm(id){const f=FARMS.find(x=>x.id===id);if(!spend(farmCost(f)))return;S.farms[id]=(S.farms[id]||0)+1;renderAll();save()}
+function buySkin(id){const s=SKINS.find(x=>x.id===id);if(!spend(s.price))return;S.inventory.push(id);S.equippedSkin=id;renderAll();save()}
+function equip(id){S.equippedSkin=id;renderAll();save()}
 
-        function updateUI() {
-            document.getElementById('balance').innerText = state.balance.toLocaleString();
-            document.getElementById('top-balance').innerText = state.balance.toLocaleString();
-            document.getElementById('top-level').innerText = state.level;
-            document.getElementById('top-passive').innerText = state.passiveIncome.toLocaleString();
-            document.getElementById('boost-cost').innerText = state.boostCost.toLocaleString();
-            document.getElementById('progress-text').innerText = state.taps + " / " + state.tapsRequired;
-            
-            document.getElementById('energy-text').innerText = state.energy + " / " + state.maxEnergy;
-            let energyPercent = (state.energy / state.maxEnergy) * 100;
-            if(energyPercent > 100) energyPercent = 100;
-            document.getElementById('energy-bar').style.width = energyPercent + "%";
-            if(state.energy < 20) {
-                document.getElementById('energy-bar').style.background = "#e74c3c"; 
-            } else {
-                document.getElementById('energy-bar').style.background = "#00b894"; 
-            }
+// ===== ДРУЗЬЯ =====
+function invite(){
+  if(!botName)return toast('Ссылка пока недоступна');
+  const l='https://t.me/'+botName+'?start='+(tg.initDataUnsafe.user||{}).id;
+  tg.openTelegramLink('https://t.me/share/url?url='+encodeURIComponent(l)+'&text='+encodeURIComponent('Залетай в Pumpkin Mega 🎃 — тапай тыкву и копи миллионы!'));
+}
+async function loadTop(){
+  try{const r=await api('/api/top');$('top').innerHTML=r.map((u,i)=>'<div class="top"><span>'+(['🥇','🥈','🥉'][i]||(i+1)+'.')+' '+u.name.replace(/</g,'&lt;')+'</span><span>'+fmt(u.score)+'</span></div>').join('')||'<p>Пока никого нет</p>'}catch(e){$('top').innerHTML='<p>Не удалось загрузить</p>'}
+  $('fc').innerText=S.friends;
+}
 
-            let percent = (state.taps / state.tapsRequired) * 100;
-            if(percent > 100) percent = 100;
-            document.getElementById('progress-bar').style.width = percent + "%";
+// ===== АДМИНКА (доступ проверяет сервер по ADMIN_IDS) =====
+function adm(a){
+  if(!isAdmin)return;
+  if(a==='coins')gain(1e6);
+  if(a==='skins')SKINS.forEach(s=>{if(!S.inventory.includes(s.id))S.inventory.push(s.id)});
+  if(a==='power')S.adminPower+=100;
+  if(a==='passive')S.adminPassive+=100;
+  if(a==='energy')S.energy=maxEn();
+  if(a==='reset'){const k=S.lastLogin;S=JSON.parse(JSON.stringify(DEF));S.lastLogin=k}
+  toast('✅ Готово');renderAll();save();
+}
 
-            let activeEmoji = "🎃";
-            if (state.equippedSkin && state.equippedSkin !== "default") {
-                let skin = skins.find(s => s.id === state.equippedSkin);
-                if (skin) activeEmoji = skin.emoji;
-            } else {
-                activeEmoji = levelEmojis[Math.min(state.level - 1, levelEmojis.length - 1)];
-            }
-            document.getElementById('pumpkin').innerText = activeEmoji;
-
-            updateDailyUI();
-            renderTasks();
-            renderShopSkins();
-            renderShopCards();
-        }
-
-        document.getElementById('click-area').addEventListener('touchstart', function(e) {
-            e.preventDefault();
-            
-            if (state.energy <= 0) {
-                tg.showAlert("😴 Энергия закончилась! Подожди, она восстанавливается.");
-                return;
-            }
-
-            state.balance += state.tapPower;
-            state.taps += 1;
-            state.totalTaps += 1;
-            state.energy -= 1; 
-            
-            if (state.taps >= state.tapsRequired) {
-                state.taps = 0;
-                state.level += 1;
-                state.tapsRequired *= 10; 
-                tg.showAlert("🎉 НОВЫЙ УРОВЕНЬ!");
-            }
-
-            let coin = document.createElement('div');
-            coin.className = 'coin-anim';
-            coin.innerText = "+" + state.tapPower;
-            coin.style.left = (e.touches[0].clientX - 10) + "px";
-            coin.style.top = (e.touches[0].clientY - 20) + "px";
-            document.body.appendChild(coin);
-            setTimeout(() => coin.remove(), 800);
-
-            updateUI();
-        }, {passive: false});
-
-        function saveGame() {
-            state.lastLogin = Date.now();
-            fetch('/api/save', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ user_id: uid, data: state })
-            });
-        }
-        setInterval(saveGame, 5000);
-
-        function switchTab(tabId, el) {
-            document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
-            document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-            document.getElementById('screen-' + tabId).classList.add('active');
-            el.classList.add('active');
-        }
-
-        // ===== СЕКРЕТНАЯ АДМИНКА =====
-        function secretClick() {
-            secretTapCount++;
-            clearTimeout(secretTapTimer);
-            if (secretTapCount >= 5) {
-                document.getElementById('secret-modal').style.display = 'flex';
-                secretTapCount = 0;
-            } else {
-                secretTapTimer = setTimeout(() => { secretTapCount = 0; }, 1500);
-            }
-        }
-
-        function checkSecret() {
-            let code = document.getElementById('secret-input').value;
-            // ИЗМЕНЕННЫЙ ПАРОЛЬ ТУТ
-            if (code === "505050") {
-                document.getElementById('nav-admin').style.display = 'flex';
-                closeSecretModal();
-                tg.showAlert("✅ Доступ разрешен!");
-            } else {
-                tg.showAlert("❌ Неверный код!");
-            }
-            document.getElementById('secret-input').value = "";
-        }
-
-        function closeSecretModal() { document.getElementById('secret-modal').style.display = 'none'; }
-
-        function adminAddCoins() { state.balance += 1000000; updateUI(); saveGame(); }
-        function adminUnlockSkins() { skins.forEach(s => { if (!state.inventory.includes(s.id)) state.inventory.push(s.id); }); updateUI(); saveGame(); tg.showAlert("👑 Все тыквы открыты!"); }
-        function adminMaxPower() { state.tapPower += 100; updateUI(); saveGame(); }
-        function adminMaxPassive() { state.passiveIncome += 100; updateUI(); saveGame(); }
-        function adminRefillEnergy() { state.energy = state.maxEnergy; updateUI(); saveGame(); tg.showAlert("🔋 Энергия восстановлена!"); }
-        function adminMaxEnergy() { state.maxEnergy += 100; state.energy += 100; updateUI(); saveGame(); tg.showAlert("🔋 Максимум энергии увеличен!"); }
-        
-        function adminReset() {
-            state = { balance: 0, level: 1, taps: 0, tapsRequired: 100, tapPower: 1, friends: 0, boostCost: 1000, lastDaily: 0, inventory: ["default"], equippedSkin: "default", lastLogin: Date.now(), passiveIncome: 0, cardsOwned: [], claimedTasks: [], totalTaps: 0, boostsBought: 0, energy: 100, maxEnergy: 100 };
-            updateUI(); saveGame(); tg.showAlert("🗑 Аккаунт сброшен!");
-        }
-
-        // ===== РУЛЕТКА =====
-        let isWheelSpinning = false;
-        function spinWheel() {
-            if (isWheelSpinning) return;
-            if (state.balance < 1000) return tg.showAlert("❌ Нужно 1000 монет!");
-            
-            state.balance -= 1000;
-            updateUI();
-            isWheelSpinning = true;
-            document.getElementById('btn-spin').innerText = "Крутим...";
-            
-            const wheel = document.getElementById('wheel');
-            const randomDeg = Math.floor(Math.random() * 360) + 720; 
-            wheel.style.transform = `rotate(${randomDeg}deg)`;
-
-            setTimeout(() => {
-                let prize = 0;
-                let deg = randomDeg % 360;
-                
-                if (deg >= 0 && deg < 60) prize = 1000;
-                else if (deg >= 60 && deg < 120) prize = 0;
-                else if (deg >= 120 && deg < 180) prize = 5000;
-                else if (deg >= 180 && deg < 240) prize = 100;
-                else if (deg >= 240 && deg < 300) prize = 50000;
-                else prize = 500;
-
-                state.balance += prize;
-                isWheelSpinning = false;
-                document.getElementById('btn-spin').innerText = "Крутить (1000 💰)";
-                
-                if (prize > 0) tg.showAlert(`🎉 Ты выиграл ${prize.toLocaleString()} монет!`);
-                else tg.showAlert(`😢 Пусто! Попробуй еще раз.`);
-                
-                updateUI();
-                saveGame();
-            }, 4200);
-        }
-
-        // ===== ЗАДАНИЯ =====
-        function renderTasks() {
-            let list = document.getElementById('tasks-list');
-            list.innerHTML = "";
-            tasksData.forEach(t => {
-                let current = state[t.type] || 0;
-                let isClaimed = state.claimedTasks.includes(t.id);
-                let isDone = current >= t.goal;
-
-                let btnHtml = "";
-                if (isClaimed) btnHtml = `<span style="color: #00b894; font-weight: bold;">✅ Получено</span>`;
-                else if (isDone) btnHtml = `<button class="btn buy-btn" onclick="claimTask('${t.id}')">Забрать</button>`;
-                else btnHtml = `<span style="color: #888; font-size: 12px;">В процессе</span>`;
-
-                let item = document.createElement('div');
-                item.className = 'task-item';
-                item.innerHTML = `
-                    <div class="task-info">
-                        <h4>${t.name}</h4>
-                        <p>Награда: ${t.reward.toLocaleString()} 💰</p>
-                        <p>Прогресс: ${Math.min(current, t.goal)} / ${t.goal}</p>
-                    </div>
-                    ${btnHtml}
-                `;
-                list.appendChild(item);
-            });
-        }
-
-        function claimTask(id) {
-            let t = tasksData.find(x => x.id === id);
-            if (t && !state.claimedTasks.includes(id)) {
-                state.claimedTasks.push(id);
-                state.balance += t.reward;
-                tg.showAlert(`✅ Награда ${t.reward.toLocaleString()} монет получена!`);
-                updateUI();
-                saveGame();
-            }
-        }
-
-        function updateDailyUI() {
-            let now = Date.now();
-            let cooldown = 24 * 60 * 60 * 1000; 
-            let timePassed = now - state.lastDaily;
-            let btn = document.getElementById('btn-daily');
-            let timerText = document.getElementById('timer-text');
-            
-            if (timePassed >= cooldown) {
-                btn.disabled = false;
-                btn.innerText = "Открыть подарок 🎁";
-                timerText.innerText = "Подарок доступен!";
-            } else {
-                let remaining = cooldown - timePassed;
-                let hours = Math.floor(remaining / (1000 * 60 * 60));
-                let minutes = Math.floor((remaining % (1000 * 60 * 60)) / (1000 * 60));
-                let seconds = Math.floor((remaining % (1000 * 60)) / 1000);
-                btn.disabled = true;
-                btn.innerText = "Уже открыто";
-                timerText.innerText = `Следующий через: ${hours}ч ${minutes}м ${seconds}с`;
-            }
-        }
-        setInterval(updateDailyUI, 1000);
-
-        function openDailyBox() {
-            let now = Date.now();
-            if (now - state.lastDaily >= 24 * 60 * 60 * 1000) {
-                let reward = Math.floor(Math.random() * 9000) + 1000; 
-                state.balance += reward;
-                state.lastDaily = now;
-                tg.showAlert(`🎁 Ты нашел ${reward.toLocaleString()} монет!`);
-                updateUI();
-                saveGame();
-            }
-        }
-
-        // ===== МАГАЗИН =====
-        function switchShopTab(tab, el) {
-            document.querySelectorAll('.shop-tab').forEach(t => t.classList.remove('active'));
-            document.querySelectorAll('.shop-content').forEach(c => c.classList.remove('active'));
-            el.classList.add('active');
-            document.getElementById('shop-' + tab).classList.add('active');
-        }
-
-        function renderShopSkins() {
-            let container = document.getElementById('shop-skins');
-            container.innerHTML = "";
-            skins.forEach(skin => {
-                let owned = state.inventory.includes(skin.id);
-                let equipped = state.equippedSkin === skin.id;
-                let btnHtml = "";
-                
-                if (equipped) btnHtml = `<button class="btn buy-btn" disabled style="background:#444; color:#888;">Надет</button>`;
-                else if (owned) btnHtml = `<button class="btn buy-btn equip-btn" onclick="equipSkin('${skin.id}')">Надеть</button>`;
-                else btnHtml = `<button class="btn buy-btn" onclick="buySkin('${skin.id}', ${skin.price})">${skin.price.toLocaleString()} 💰</button>`;
-
-                let item = document.createElement('div');
-                item.className = 'shop-item';
-                item.innerHTML = `
-                    <div class="shop-emoji">${skin.emoji}</div>
-                    <div class="shop-info"><h3>${skin.name}</h3><p>${owned ? "Куплено" : "Не куплено"}</p></div>
-                    ${btnHtml}
-                `;
-                container.appendChild(item);
-            });
-        }
-
-        function buySkin(id, price) {
-            if (state.balance >= price) {
-                state.balance -= price;
-                state.inventory.push(id);
-                state.equippedSkin = id;
-                tg.showAlert("🛍️ Тыква куплена и надета!");
-                updateUI(); saveGame();
-            } else tg.showAlert("❌ Недостаточно монет!");
-        }
-
-        function equipSkin(id) {
-            state.equippedSkin = id;
-            updateUI(); saveGame();
-        }
-
-        function renderShopCards() {
-            let container = document.getElementById('shop-cards');
-            container.innerHTML = "";
-            cards.forEach(card => {
-                let owned = state.cardsOwned.includes(card.id);
-                let btnHtml = owned 
-                    ? `<button class="btn buy-btn" disabled style="background:#444; color:#888;">Куплено</button>`
-                    : `<button class="btn buy-btn" onclick="buyCard('${card.id}', ${card.price}, ${card.income})">${card.price.toLocaleString()} 💰</button>`;
-
-                let item = document.createElement('div');
-                item.className = 'shop-item';
-                item.innerHTML = `
-                    <div class="shop-emoji">${card.emoji}</div>
-                    <div class="shop-info">
-                        <h3>${card.name}</h3>
-                        <p>+${card.income.toLocaleString()} 💰/сек</p>
-                    </div>
-                    ${btnHtml}
-                `;
-                container.appendChild(item);
-            });
-        }
-
-        function buyCard(id, price, income) {
-            if (state.balance >= price) {
-                state.balance -= price;
-                state.cardsOwned.push(id);
-                state.passiveIncome += income;
-                tg.showAlert(`🏭 Куплено! Теперь пассив: +${state.passiveIncome.toLocaleString()}/сек`);
-                updateUI(); saveGame();
-            } else tg.showAlert("❌ Недостаточно монет!");
-        }
-
-        function buyBoost() {
-            if(state.balance >= state.boostCost) {
-                state.balance -= state.boostCost;
-                state.tapPower += 1;
-                state.boostsBought += 1;
-                state.boostCost = Math.floor(state.boostCost * 2.5);
-                updateUI(); saveGame();
-            } else tg.showAlert("❌ Недостаточно монет!");
-        }
-
-        function inviteFriend() {
-            let refLink = "https://t.me/" + tg.initDataUnsafe.bot_username + "?start=" + uid;
-            tg.openTelegramLink("https://t.me/share/url?url=" + refLink + "&text=Залетай в игру, там реально платят!");
-        }
-    </script>
+function buildFx(){const e=['🦇','👻','🕸️','🍬','🍂'];let h='';for(let i=0;i<9;i++)h+='<span style="left:'+Math.random()*95+'%;font-size:'+(16+Math.random()*20)+'px;animation-duration:'+(18+Math.random()*20)+'s;animation-delay:-'+Math.random()*30+'s">'+e[i%5]+'</span>';$('fx').innerHTML=h}
+</script>
 </body>
 </html>
 """
 
 # ===== API =====
 async def handle_index(request):
-    return web.Response(text=HTML_PAGE, content_type='text/html')
+    return web.Response(text=HTML_PAGE, content_type="text/html")
 
 async def handle_load(request):
-    uid = request.query.get('user_id')
-    if uid in users:
-        return web.json_response(users[uid])
-    return web.json_response({
-        "balance": 0, "level": 1, "taps": 0, 
-        "tapsRequired": 100, "tapPower": 1, 
-        "friends": 0, "boostCost": 1000, 
-        "lastDaily": 0, "inventory": ["default"], "equippedSkin": "default",
-        "lastLogin": 0, "passiveIncome": 0, "cardsOwned": [], "claimedTasks": [],
-        "totalTaps": 0, "boostsBought": 0,
-        "energy": 100, "maxEnergy": 100
-    })
+    global dirty
+    u = check_init(request.headers.get("X-Init", ""))
+    if not u:
+        return web.json_response({"error": "auth"}, status=403)
+    uid = str(u["id"])
+    rec = db.setdefault(uid, new_rec())
+    rec["name"] = u.get("first_name", "Игрок")
+    d, bonus = rec["data"], 0
+    if d is None:
+        bonus, rec["pending"] = rec["pending"], 0
+    else:
+        d["balance"] = d.get("balance", 0) + rec["pending"]
+        d["totalEarned"] = d.get("totalEarned", 0) + rec["pending"]
+        rec["pending"] = 0
+        d["friends"], d["refPassive"] = rec["friends"], rec["refPassive"]
+    dirty = True
+    return web.json_response({"data": d, "bonus": bonus, "admin": uid in ADMIN_IDS, "bot": BOT_USERNAME})
 
 async def handle_save(request):
-    data = await request.json()
-    uid = str(data['user_id'])
-    users[uid] = data['data']
+    global dirty
+    u = check_init(request.headers.get("X-Init", ""))
+    if not u:
+        return web.json_response({"error": "auth"}, status=403)
+    body = await request.json()
+    d = body.get("data")
+    if not isinstance(d, dict) or len(json.dumps(d)) > 20000:
+        return web.json_response({"error": "bad data"}, status=400)
+    rec = db.setdefault(str(u["id"]), new_rec())
+    d["friends"], d["refPassive"] = rec["friends"], rec["refPassive"]  # рефералку считает только сервер
+    rec["data"] = d
+    rec["name"] = u.get("first_name", "Игрок")
+    rec["score"] = d.get("totalEarned", 0) if isinstance(d.get("totalEarned"), (int, float)) else 0
+    dirty = True
     return web.json_response({"status": "ok"})
+
+async def handle_top(request):
+    if not check_init(request.headers.get("X-Init", "")):
+        return web.json_response({"error": "auth"}, status=403)
+    best = sorted(db.values(), key=lambda r: r.get("score", 0), reverse=True)[:10]
+    return web.json_response([{"name": r["name"], "score": r.get("score", 0)} for r in best if r.get("score", 0) > 0])
 
 # ===== БОТ =====
 @router.message(Command("start"))
-async def cmd_start(message: Message):
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎃 Играть", web_app=WebAppInfo(url=WEBAPP_URL))]
-    ])
-    await message.answer("Добро пожаловать в Pumpkin Mega! 🎃\nЖми кнопку ниже, чтобы начать зарабатывать миллионы.", reply_markup=kb)
+async def cmd_start(message: Message, command: CommandObject):
+    global dirty
+    uid, arg = str(message.from_user.id), command.args
+    if uid not in db:
+        db[uid] = new_rec(message.from_user.first_name)
+        if arg and arg.isdigit() and arg != uid and arg in db:
+            db[uid]["refBy"] = arg
+            db[uid]["pending"] = 10000
+            inv = db[arg]
+            inv["pending"] += 50000
+            inv["refPassive"] += 5
+            inv["friends"] += 1
+            try:
+                await bot.send_message(int(arg), f"👥 По твоей ссылке пришёл {message.from_user.first_name}!\n+50 000 💰 и +5 к пассиву")
+            except Exception:
+                pass
+        dirty = True
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎃 Играть", web_app=WebAppInfo(url=WEBAPP_URL))]])
+    await message.answer("Добро пожаловать в Pumpkin Mega! 🎃\nТапай тыкву, лови золотые звёзды и копи миллионы.", reply_markup=kb)
 
 async def main():
+    global BOT_USERNAME
+    BOT_USERNAME = (await bot.get_me()).username
     app = web.Application()
-    app.router.add_get('/', handle_index)
-    app.router.add_get('/api/load', handle_load)
-    app.router.add_post('/api/save', handle_save)
-    
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/api/load", handle_load)
+    app.router.add_post("/api/save", handle_save)
+    app.router.add_get("/api/top", handle_top)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 8080))
-    site = web.TCPSite(runner, '0.0.0.0', port) 
-    await site.start()
-
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    asyncio.create_task(flush_loop())
     dp.include_router(router)
     print(f"Сервер запущен на порту {port}!")
     await dp.start_polling(bot)
